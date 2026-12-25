@@ -11,6 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+import base64
 import json
 import shutil
 import subprocess
@@ -29,7 +30,7 @@ from transformers import (
     PreTrainedTokenizerFast,
     T5Tokenizer,
 )
-from transformers.utils import cached_file
+from transformers.utils import cached_file, is_mistral_common_available
 from utils_tests import (
     _ARCHITECTURES_TO_EXPECTED_INT8,
     HUB_MODEL_NAMES,
@@ -44,6 +45,7 @@ from utils_tests import (
 )
 
 from optimum.exporters.openvino.__main__ import main_export
+from optimum.exporters.openvino.convert import export_tokenizer
 from optimum.exporters.openvino.utils import COMPLEX_CHAT_TEMPLATES
 from optimum.intel import (  # noqa
     OVAssistantForCausalLM,
@@ -1195,6 +1197,82 @@ class OVCLIExportTestCase(unittest.TestCase):
         else:
             self.assertIs(converted_tokenizer, fast_tokenizer)
             from_pretrained.assert_called_once_with(tokenizer_path)
+
+    @unittest.skipIf(not is_openvino_tokenizers_available(), reason="test required openvino tokenizers")
+    def test_export_tekken_tokenizer(self):
+        """A tokenizer that only has `tekken.json` gives the same tokens as mistral-common once exported."""
+        try:
+            from transformers import MistralCommonBackend
+            from transformers.integrations.mistral.tokenizer import convert_tekken_tokenizer
+        except ImportError:
+            self.skipTest("the conversion of `tekken.json` with its chat template requires transformers>=5.15")
+        if not is_mistral_common_available():
+            self.skipTest("test requires mistral-common")
+        import openvino as ov
+
+        special_tokens = ["<unk>", "<s>", "</s>", "[INST]", "[/INST]", "[AVAILABLE_TOOLS]", "[/AVAILABLE_TOOLS]"]
+        special_tokens += ["[TOOL_RESULTS]", "[/TOOL_RESULTS]", "[TOOL_CALLS]", "[IMG]", "<pad>", "[IMG_BREAK]"]
+        special_tokens += ["[IMG_END]", "[PREFIX]", "[MIDDLE]", "[SUFFIX]", "[SYSTEM_PROMPT]", "[/SYSTEM_PROMPT]"]
+        special_tokens += ["[TOOL_CONTENT]"]
+        # every byte, then merges by priority: "hello" is split differently if "el" comes before "he"
+        vocab = [bytes([i]) for i in range(256)] + [
+            b"he",
+            b"el",
+            b"ll",
+            b"hell",
+            b"hello",
+            b" w",
+            b" wo",
+            "é".encode(),
+        ]
+        tekken = {
+            "config": {
+                "pattern": r"[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s+",
+                "num_vocab_tokens": len(vocab),
+                "default_vocab_size": len(vocab) + len(special_tokens),
+                "default_num_special_tokens": len(special_tokens),
+                "version": "v7",
+            },
+            "vocab": [
+                {"rank": i, "token_bytes": base64.b64encode(token).decode(), "token_str": None}
+                for i, token in enumerate(vocab)
+            ],
+            "special_tokens": [
+                {"rank": i, "token_str": token, "is_control": True} for i, token in enumerate(special_tokens)
+            ],
+        }
+        with TemporaryDirectory() as tmpdir:
+            (Path(tmpdir) / "tekken.json").write_text(json.dumps(tekken))
+            tokenizer = MistralCommonBackend.from_pretrained(tmpdir)
+            export_tokenizer(tokenizer, tmpdir, task="text-generation-with-past")
+
+            core = ov.Core()
+            ov_tokenizer = core.compile_model(Path(tmpdir) / "openvino_tokenizer.xml", "CPU")
+            ov_detokenizer = core.compile_model(Path(tmpdir) / "openvino_detokenizer.xml", "CPU")
+            reference = tokenizer.tokenizer.instruct_tokenizer.tokenizer
+            for text in ("hello world", "  L'été : 12345 €\n\tx = 日本 👩‍👧", "a"):
+                expected = reference.encode(text, bos=True, eos=False)
+                self.assertGreater(len(expected), 1)
+                tokens = ov_tokenizer([text])["input_ids"]
+                self.assertEqual(tokens[0].tolist(), expected)
+                self.assertEqual(ov_detokenizer(tokens)["string_output"][0], text)
+            special_ids = [special_tokens.index(token) for token in ("<s>", "[INST]", "[/INST]", "</s>", "<pad>")]
+            tokens = ov_tokenizer(["[INST][/INST]</s><pad>"])["input_ids"][0].tolist()
+            self.assertEqual(tokens, special_ids)
+
+            messages = [
+                {"role": "system", "content": "Be brief."},
+                {"role": "user", "content": "hello"},
+                {"role": "assistant", "content": "world"},
+                {"role": "user", "content": "hello world"},
+            ]
+            chat_template = core.read_model(Path(tmpdir) / "openvino_tokenizer.xml").get_rt_info("chat_template").value
+            prompt = convert_tekken_tokenizer(str(Path(tmpdir) / "tekken.json")).apply_chat_template(
+                messages, chat_template=chat_template, tokenize=False
+            )
+            # the template writes the BOS token itself
+            tokens = ov_tokenizer([prompt.removeprefix("<s>")])["input_ids"][0].tolist()
+            self.assertEqual(tokens, list(tokenizer.apply_chat_template(messages, return_dict=False)))
 
     @parameterized.expand(TOKENIZER_CHAT_TEMPLATE_TESTS_MODELS)
     @unittest.skipIf(not is_openvino_tokenizers_available(), reason="test required openvino tokenizers")

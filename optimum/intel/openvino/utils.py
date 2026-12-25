@@ -254,6 +254,21 @@ def maybe_convert_tokenizer_to_fast(
     if isinstance(hf_tokenizer, PreTrainedTokenizerFast):
         return hf_tokenizer
 
+    if type(hf_tokenizer).__name__ == "MistralCommonBackend" and (tokenizer_path / "tekken.json").is_file():
+        # openvino_tokenizers cannot read the tokenizers of mistral-common, but transformers can convert their `tekken.json`
+        try:
+            from transformers.integrations.mistral.tokenizer import convert_tekken_tokenizer
+
+            fast_tokenizer = convert_tekken_tokenizer(str(tokenizer_path / "tekken.json"))
+            # mistral-common always adds the BOS token, the converted tokenizer does not by default
+            fast_tokenizer.add_bos_token = True
+            return fast_tokenizer
+        except Exception as ex:
+            logger.warning(
+                f"`tekken.json` could not be converted, the OpenVINO tokenizer is not saved. The conversion needs transformers>=5.15: {ex}"
+            )
+            return hf_tokenizer
+
     if isinstance(hf_tokenizer, NEED_CONVERT_TO_FAST_TOKENIZER):
         try:
             return AutoTokenizer.from_pretrained(tokenizer_path)

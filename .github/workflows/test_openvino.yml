@@ -112,3 +112,10 @@ jobs:
         name: Test with Pytest - Nightly OpenVINO
         run: |
           pytest tests/openvino/test_modeling_basic.py --durations=0
+
+      # installed last: transformers selects other tokenizer classes for the Mistral models when mistral-common is present
+      - if: ${{ matrix.test-pattern == '*export*' && matrix.transformers-version == 'latest' }}
+        name: Test with Pytest - mistral-common tokenizers
+        run: |
+          uv pip install "mistral-common>=1.11.5"
+          pytest tests/openvino/test_exporters_cli.py -k "tekken" --durations=0
