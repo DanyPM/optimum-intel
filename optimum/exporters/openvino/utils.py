@@ -928,6 +928,28 @@ def allow_skip_tracing_check(library_name, model_type):
     return model_type in SKIP_CHECK_TRACE_MODELS
 
 
+def _image_processor_from_mistral_common(tokenizer):
+    """
+    Image processor with the settings that mistral-common applies, or `None` for a tokenizer without images.
+
+    `MistralCommonBackend` prepares the images itself, so these checkpoints have no `preprocessor_config.json`, while
+    OpenVINO GenAI reads the size, patch size, mean and standard deviation from this file.
+    """
+    from mistral_common.tokens.tokenizers.image import DATASET_MEAN, DATASET_STD
+    from transformers import PixtralImageProcessor
+
+    image_encoder = getattr(tokenizer.tokenizer.instruct_tokenizer, "image_encoder", None)
+    if image_encoder is None:
+        return None
+    image_config = image_encoder.image_config
+    return PixtralImageProcessor(
+        patch_size=image_config.image_patch_size,
+        size={"longest_edge": image_config.max_image_size},
+        image_mean=list(DATASET_MEAN),
+        image_std=list(DATASET_STD),
+    )
+
+
 # TO DO: load_preprocessors should be removed once this is included in https://github.com/huggingface/optimum/blob/fa87c66967595b8af4de529500868840a3443611/optimum/utils/save_utils.py#L27 (
 def load_preprocessors(
     src_name_or_path: Union[str, Path], subfolder: str = "", trust_remote_code: bool = False, model_type: str = None
@@ -976,6 +998,10 @@ def load_preprocessors(
             preprocessors.append(MistralCommonBackend.from_pretrained(src_name_or_path))
         except Exception as ex:
             logger.warning(f"The tokenizer of {src_name_or_path} is not saved: {ex}")
+        else:
+            image_processor = _image_processor_from_mistral_common(preprocessors[0])
+            if image_processor is not None:
+                preprocessors.append(image_processor)
     if model_type == "phi4mm":
         # audio feature extractor config overrides image processor config during saving, need to save it explicitly
         try:

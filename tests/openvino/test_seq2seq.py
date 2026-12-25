@@ -1295,13 +1295,49 @@ class OVModelForVisualCausalLMIntegrationTest(OVSeq2SeqTestMixin):
         from optimum.exporters.openvino.utils import load_preprocessors
 
         model_id = MODEL_NAMES[model_arch]
-        (tokenizer,) = load_preprocessors(model_id, model_type=model_arch)
+        tokenizer, _ = load_preprocessors(model_id, model_type=model_arch)
         self.assertIsInstance(tokenizer, MistralCommonBackend)
         self.assertNotIsInstance(
             AutoTokenizer.from_pretrained(model_id),
             MistralCommonBackend,
             "AutoTokenizer supports mistral5_nemochonk: remove its special case from `load_preprocessors`",
         )
+
+    def test_mistral5_nemochonk_image_processor(self):
+        """The export saves the image settings of mistral-common, which the checkpoint does not have as a file."""
+        model_arch = "mistral5_nemochonk"
+        if model_arch not in self.SUPPORTED_ARCHITECTURES:
+            self.skipTest(f"{model_arch} is not supported by the installed transformers version")
+        from mistral_common.protocol.instruct.chunk import ImageChunk
+        from mistral_common.tokens.tokenizers.image import DATASET_MEAN, DATASET_STD
+
+        from optimum.exporters.openvino.utils import load_preprocessors, save_preprocessors
+
+        model_id = MODEL_NAMES[model_arch]
+        self.assertFalse((Path(model_id) / "preprocessor_config.json").exists())
+        preprocessors = load_preprocessors(model_id, model_type=model_arch)
+        with TemporaryDirectory() as tmpdir:
+            save_preprocessors(preprocessors, AutoConfig.from_pretrained(model_id), tmpdir, trust_remote_code=False)
+            image_processor = AutoImageProcessor.from_pretrained(tmpdir)
+
+        image_encoder = preprocessors[0].tokenizer.instruct_tokenizer.image_encoder
+        self.assertEqual(image_processor.patch_size, image_encoder.image_config.image_patch_size)
+        self.assertEqual(image_processor.size["longest_edge"], image_encoder.image_config.max_image_size)
+        self.assertEqual(tuple(image_processor.image_mean), tuple(DATASET_MEAN))
+        self.assertEqual(tuple(image_processor.image_std), tuple(DATASET_STD))
+        # as in Mistral 3 checkpoints, the saved patch size is the one before the merge of the patches: PixtralProcessor and
+        # OpenVINO GenAI multiply it by the merge size to choose the size of the image
+        patch_size = image_processor.patch_size * image_encoder.image_config.spatial_merge_size
+        x, y = np.meshgrid(np.linspace(0, 255, 64), np.linspace(0, 255, 48))
+        gradient = Image.fromarray(np.stack([x, y, np.full_like(x, 90)], axis=-1).astype(np.uint8))
+        for size in ((56, 84), (640, 480), (2000, 1500)):
+            with self.subTest(size=size):
+                image = gradient.resize(size)
+                expected = image_encoder(ImageChunk(image=image)).image
+                actual = image_processor(image, patch_size=patch_size, return_tensors="np")["pixel_values"][0]
+                self.assertEqual(actual.shape, expected.shape)
+                # the two resizing methods round differently, by less than one level of 255 (about 0.015 once normalized)
+                np.testing.assert_allclose(actual, expected, atol=0.02)
 
     def test_lfm3_omni_compare_to_transformers(self):
         model_arch = "lfm3_omni"
