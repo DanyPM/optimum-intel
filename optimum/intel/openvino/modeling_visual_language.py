@@ -2296,6 +2296,31 @@ class _OVMistral3ForCausalLM(OVModelForVisualCausalLM):
 
         return image_features
 
+    def _expand_inputs_for_generation(self, expand_size=1, is_encoder_decoder=False, input_ids=None, **model_kwargs):
+        # The images of a prompt are repeated as a group: repeating each one in place would mix them between the beams.
+        vision_inputs = {}
+        pixel_values = model_kwargs.get("pixel_values")
+        if expand_size > 1 and pixel_values is not None and input_ids is not None:
+            pixel_values = torch.as_tensor(model_kwargs.pop("pixel_values"))
+            image_sizes = model_kwargs.pop("image_sizes", None)
+            if image_sizes is None:
+                image_sizes = [pixel_values.shape[-2:]] * pixel_values.shape[0]
+            image_sizes = torch.as_tensor(image_sizes)
+            token_size = self.config.vision_config.patch_size * self.config.spatial_merge_size
+            num_tokens = (image_sizes // token_size).prod(dim=-1)
+            first_tokens = num_tokens.cumsum(0) - num_tokens
+            prompt_ends = (input_ids == self.config.image_token_id).sum(dim=-1).cumsum(0)
+            # images without tokens go to the last prompt, `merge_vision_text_embeddings` raises an error for them
+            prompt_ids = torch.searchsorted(prompt_ends, first_tokens, right=True).clamp(max=input_ids.shape[0] - 1)
+            order = torch.cat(
+                [(prompt_ids == i).nonzero().flatten().repeat(expand_size) for i in range(input_ids.shape[0])]
+            )
+            vision_inputs = {"pixel_values": pixel_values[order], "image_sizes": image_sizes[order]}
+        input_ids, model_kwargs = super()._expand_inputs_for_generation(
+            expand_size=expand_size, is_encoder_decoder=is_encoder_decoder, input_ids=input_ids, **model_kwargs
+        )
+        return input_ids, {**model_kwargs, **vision_inputs}
+
     # Adopted from https://github.com/huggingface/transformers/blob/v5.2.0/src/transformers/models/mistral3/modeling_mistral3.py#L258-L280
     # and https://github.com/huggingface/transformers/blob/v5.2.0/src/transformers/models/mistral3/modeling_mistral3.py#L313-L324
     def merge_vision_text_embeddings(
@@ -2311,6 +2336,11 @@ class _OVMistral3ForCausalLM(OVModelForVisualCausalLM):
         inputs_embeds = torch.from_numpy(inputs_embeds) if isinstance(inputs_embeds, np.ndarray) else inputs_embeds
 
         special_image_mask = (input_ids == self.config.image_token_id).unsqueeze(-1)
+        n_image_tokens, n_image_features = int(special_image_mask.sum()), image_features.shape[0]
+        if n_image_tokens != n_image_features:
+            raise ValueError(
+                f"Image features and image tokens do not match: tokens: {n_image_tokens}, features: {n_image_features}"
+            )
         special_image_mask = special_image_mask.expand_as(inputs_embeds).to(inputs_embeds.device)
         image_features = image_features.to(inputs_embeds.device, inputs_embeds.dtype)
         inputs_embeds = inputs_embeds.masked_scatter(special_image_mask, image_features)

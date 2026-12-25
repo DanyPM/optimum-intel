@@ -1051,6 +1051,58 @@ class OVModelForVisualCausalLMIntegrationTest(OVSeq2SeqTestMixin):
         del transformers_model, ov_model
         gc.collect()
 
+    @parameterized.expand(["mistral3", "ministral3"])
+    def test_batched_images_with_beams(self, model_arch):
+        """Every beam gets all the images of its prompt, with several images of different sizes per prompt."""
+        if model_arch not in self.SUPPORTED_ARCHITECTURES:
+            self.skipTest(f"{model_arch} is not supported by the installed transformers version")
+        model_id = MODEL_NAMES[model_arch]
+        transformers_model = AutoModelForImageTextToText.from_pretrained(model_id, dtype=torch.float32).eval()
+        ov_model = self.OVMODEL_CLASS.from_pretrained(
+            model_id, export=True, device=OPENVINO_DEVICE, ov_config=F32_CONFIG
+        )
+        config = transformers_model.config
+        token_size = config.vision_config.patch_size * config.spatial_merge_size
+        # the images have different sizes and numbers of tokens, and are padded to the same size
+        image_sizes = token_size * torch.tensor([[1, 2], [2, 2], [2, 1]])
+        first, second, third = ([config.image_token_id] * num_tokens for num_tokens in (2, 4, 2))
+        set_seed(SEED)
+        pixel_values = torch.randn(3, 3, 2 * token_size, 2 * token_size)
+        # number of images and prompts, with left padding
+        cases = {
+            "one prompt": (2, [[1, 100, *first, 101, *second, 102]]),
+            "batch": (
+                3,
+                [
+                    [1, 100, *first, 101, *second, 102],
+                    [0, 0, 0, 0, 0, 1, 100, *third, 103],
+                    [0, 0, 0, 0, 0, 0, 0, 1, 100, 104],
+                ],
+            ),
+        }
+        num_beams = 2
+        for name, (num_images, input_ids) in cases.items():
+            with self.subTest(name):
+                input_ids = torch.tensor(input_ids)
+                inputs = {
+                    "input_ids": input_ids,
+                    "attention_mask": (input_ids != 0).long(),
+                    "pixel_values": pixel_values[:num_images],
+                    "image_sizes": image_sizes[:num_images],
+                }
+                with torch.no_grad():
+                    expected_logits = transformers_model(**inputs).logits.repeat_interleave(num_beams, dim=0)
+                # transformers < 5.19 mixes the images between the beams, so its beam search is not a reference
+                expanded_ids, model_kwargs = ov_model._expand_inputs_for_generation(num_beams, **inputs)
+                logits = ov_model(input_ids=expanded_ids, **model_kwargs).logits
+                visible = model_kwargs["attention_mask"].bool()
+                torch.testing.assert_close(logits[visible], expected_logits[visible], atol=4e-3, rtol=0)
+
+        inputs = {"input_ids": torch.tensor([[1, 100, *first, 102]]), "pixel_values": pixel_values[:2]}
+        for beams in (1, num_beams):
+            with self.assertRaisesRegex(ValueError, "Image features and image tokens do not match"):
+                ov_model.generate(**inputs, image_sizes=image_sizes[:2], num_beams=beams, max_new_tokens=2)
+
     @parameterized.expand(
         ["llava", "llava_next", "llava_next_video", "llava_next_mistral"]
         if is_transformers_version("<", "5")
