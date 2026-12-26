@@ -6657,6 +6657,11 @@ class _OVIdefics3ForCausalLM(OVModelForVisualCausalLM):
             if is_transformers_version("<", "4.55"):
                 fractional_coords_h = torch.arange(0, 1 - 1e-6, 1 / nb_patches_h)
                 fractional_coords_w = torch.arange(0, 1 - 1e-6, 1 / nb_patches_w)
+            elif is_transformers_version(">=", "5.0.0"):
+                h_indices = torch.arange(nb_patches_h, device=pixel_values.device, dtype=torch.float32)
+                w_indices = torch.arange(nb_patches_w, device=pixel_values.device, dtype=torch.float32)
+                fractional_coords_h = torch.clamp(h_indices * (1.0 / nb_patches_h), max=1.0 - 1e-6)
+                fractional_coords_w = torch.clamp(w_indices * (1.0 / nb_patches_w), max=1.0 - 1e-6)
             else:
                 h_indices = torch.arange(nb_patches_h, device=pixel_values.device, dtype=pixel_values.dtype)
                 w_indices = torch.arange(nb_patches_w, device=pixel_values.device, dtype=pixel_values.dtype)

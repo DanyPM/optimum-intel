@@ -19,7 +19,7 @@ import subprocess
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import numpy as np
 import openvino
@@ -775,6 +775,35 @@ class OVModelForVisualCausalLMIntegrationTest(OVSeq2SeqTestMixin):
         self.assertEqual(openvino_model.use_cache, use_cache)
         self.assertEqual(openvino_model.language_model.stateful, stateful)
         self.assertEqual(model_has_state(openvino_model.language_model.model), stateful)
+
+    # Called without an OpenVINO model: models exported with an older transformers version can be loaded with versions
+    # that cannot export them.
+    @parameterized.expand(["idefics3", "smolvlm"])
+    def test_idefics3_patch_position_ids(self, model_arch):
+        config = AutoConfig.from_pretrained(MODEL_NAMES[model_arch])
+        transformers_model = self.get_transformer_model_class(model_arch).from_config(config).float().eval()
+        image_size, patch_size = config.vision_config.image_size, config.vision_config.patch_size
+
+        set_seed(SEED)
+        pixel_values = torch.rand(1, 2, 3, image_size, image_size)
+        pixel_attention_mask = torch.ones(1, 2, image_size, image_size, dtype=torch.bool)
+        # the second image is padded to 10 x 17 patches
+        pixel_attention_mask[0, 1, 10 * patch_size :] = False
+        pixel_attention_mask[0, 1, :, 17 * patch_size :] = False
+
+        expected = []
+        transformers_model.model.vision_model.embeddings.position_embedding.register_forward_hook(
+            lambda module, args, output: expected.append(args[0])
+        )
+        with torch.no_grad():
+            transformers_model.model.get_image_features(pixel_values, pixel_attention_mask)
+
+        ov_model = Mock(config=config)
+        MODEL_TYPE_TO_CLS_MAPPING[model_arch].get_vision_embeddings(
+            ov_model, pixel_values, input_ids=None, pixel_attention_mask=pixel_attention_mask
+        )
+        position_ids = ov_model.vision_embeddings.call_args.kwargs["patch_position_ids"]
+        self.assertTrue(torch.equal(position_ids, expected[0]))
 
     def test_find_untested_architectures(self):
         self._test_find_untested_architectures()
