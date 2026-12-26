@@ -557,6 +557,37 @@ class OVModelForImageTextToTextIntegrationTest(OVSeq2SeqTestMixin):
         gc.collect()
 
     @parameterized.expand(SUPPORTED_ARCHITECTURES)
+    def test_generate_with_cache(self, model_arch: str):
+        """The logits of every token generated with the cache match those of transformers."""
+        model_id = MODEL_NAMES[model_arch]
+        ov_model = self.OVMODEL_CLASS.from_pretrained(
+            model_id, export=True, use_cache=True, device=OPENVINO_DEVICE, ov_config=F32_CONFIG
+        )
+        transformers_model = self.AUTOMODEL_CLASS.from_pretrained(model_id)
+        feature_extractor, _ = self._get_preprocessors(model_id)
+        image = Image.fromarray(np.random.RandomState(SEED).randint(0, 256, (64, 64, 3), dtype=np.uint8))
+        pixel_values = feature_extractor(image, return_tensors="pt")["pixel_values"]
+
+        gen_kwargs = {
+            "max_new_tokens": 5,
+            "min_new_tokens": 5,
+            "num_beams": 1,
+            "do_sample": False,
+            "output_logits": True,
+            "return_dict_in_generate": True,
+        }
+        with torch.no_grad():
+            expected = transformers_model.generate(pixel_values, **gen_kwargs)
+        outputs = ov_model.generate(pixel_values, **gen_kwargs)
+        self.assertTrue(torch.equal(outputs.sequences, expected.sequences))
+        self.assertEqual(len(outputs.logits), 5)
+        torch.testing.assert_close(torch.stack(outputs.logits), torch.stack(expected.logits), atol=1e-3, rtol=0)
+
+        del transformers_model
+        del ov_model
+        gc.collect()
+
+    @parameterized.expand(SUPPORTED_ARCHITECTURES)
     @pytest.mark.run_slow
     @slow
     @pytest.mark.skipif(

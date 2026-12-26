@@ -5760,6 +5760,10 @@ class OVSeq2SeqModelPatcher(ModelPatcher):
         # re-use the patched forward method from the parent class
         self.super_patched_forward = self.patched_forward
 
+        # configs of decoder-only models, like GPT-2 in a vision-encoder-decoder, only name the self attention states:
+        # their decoder with past computes the cross attention keys and values from `encoder_hidden_states`
+        has_cross_attention_outputs = any(".encoder." in name for name in config.outputs)
+
         @functools.wraps(self.super_patched_forward)
         def patched_forward(*args, **kwargs):
             signature = inspect.signature(self.super_patched_forward)
@@ -5806,7 +5810,7 @@ class OVSeq2SeqModelPatcher(ModelPatcher):
             for name, value in outputs.items():
                 if (
                     self.real_config._behavior == "decoder"
-                    and self.real_config.use_past_in_inputs
+                    and (self.real_config.use_past_in_inputs or not has_cross_attention_outputs)
                     and name.startswith("past_key_values")
                 ):
                     filtered_outputs[name] = tuple([v[:2] for v in value])
