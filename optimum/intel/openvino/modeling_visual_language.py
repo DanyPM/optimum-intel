@@ -3541,6 +3541,16 @@ class _OVPhi3VisionForCausalLM(OVModelForVisualCausalLM):
         return inputs
 
 
+def _get_rope_deltas_with_padding(rope_deltas: torch.Tensor, attention_mask: Optional[torch.Tensor]) -> torch.Tensor:
+    """
+    Returns the offsets between the positions of the generated tokens and `cache_position`, which counts the padding.
+    `get_rope_index` already counts it in transformers < 5.3 (except for Qwen2-VL in 5.2), but not in later versions.
+    """
+    if attention_mask is None or is_transformers_version("<", "5.3"):
+        return rope_deltas
+    return rope_deltas - (attention_mask == 0).sum(dim=-1, keepdim=True)
+
+
 @dataclass
 class QWen2VLModelOutputWithPast(ModelOutput):
     loss: Optional[torch.FloatTensor] = None
@@ -3781,7 +3791,7 @@ class _OVQwen2VLForCausalLM(OVModelForVisualCausalLM):
                         attention_mask,
                     )
 
-                self.rope_deltas = rope_deltas
+                self.rope_deltas = _get_rope_deltas_with_padding(rope_deltas, attention_mask)
             # then use the prev pre-calculated rope-deltas to get the correct position ids
             else:
                 batch_size, seq_length, _ = inputs_embeds.shape
@@ -4089,7 +4099,7 @@ class _OVQwen2_5_VLForCausalLM(OVModelForVisualCausalLM):
                         second_per_grid_ts,
                         attention_mask,
                     )
-                self.rope_deltas = rope_deltas
+                self.rope_deltas = _get_rope_deltas_with_padding(rope_deltas, attention_mask)
             # then use the prev pre-calculated rope-deltas to get the correct position ids
             else:
                 batch_size, seq_length, _ = inputs_embeds.shape
@@ -4555,7 +4565,7 @@ class _OVQwen3VLForCausalLM(OVModelForVisualCausalLM):
                         video_grid_thw,
                         attention_mask=attention_mask_tensor,
                     )
-                self.rope_deltas = rope_deltas
+                self.rope_deltas = _get_rope_deltas_with_padding(rope_deltas, attention_mask_tensor)
             # then use the prev pre-calculated rope-deltas to get the correct position ids
             else:
                 batch_size, seq_length, _ = inputs_embeds.shape

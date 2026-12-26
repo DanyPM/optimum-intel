@@ -1194,6 +1194,87 @@ class OVModelForVisualCausalLMIntegrationTest(OVSeq2SeqTestMixin):
 
         gc.collect()
 
+    @parameterized.expand(["qwen2_vl", "qwen2_5_vl", "qwen3_vl"])
+    def test_left_padded_batch(self, model_arch):
+        """The steps from the cache use the same positions as transformers when the prompts have different lengths."""
+        if model_arch not in self.SUPPORTED_ARCHITECTURES:
+            self.skipTest(f"{model_arch} is not supported by the installed transformers version")
+        if model_arch == "qwen2_vl" and is_transformers_version(">=", "5.2") and is_transformers_version("<", "5.3"):
+            self.skipTest("transformers 5.2 replaces the negative rope_deltas of Qwen2-VL with 0")
+        model_id = MODEL_NAMES[model_arch]
+        transformers_model = self.get_transformer_model_class(model_arch).from_pretrained(model_id).float().eval()
+        # the rounding of the default u8 cache is as large as the effect of wrong positions on these tiny models
+        ov_config = {**F32_CONFIG, "KV_CACHE_PRECISION": "f32"}
+        ov_model = self.OVMODEL_CLASS.from_pretrained(
+            model_id, export=True, device=OPENVINO_DEVICE, ov_config=ov_config
+        )
+        config = transformers_model.config
+        for model in (ov_model, transformers_model):
+            model.generation_config.eos_token_id = None
+            model.config.eos_token_id = None
+
+        set_seed(SEED)
+        num_new_tokens = 6
+        forced_tokens = torch.randint(100, 900, (2, num_new_tokens)).tolist()
+        # patches are merged 2 x 2
+        image = [config.vision_start_token_id, *[config.image_token_id] * 4, config.vision_end_token_id]
+        text = list(range(100, 125))
+
+        def get_inputs(prompts, num_images=0):
+            length = max(len(prompt) for prompt in prompts)
+            input_ids = torch.tensor([[0] * (length - len(prompt)) + prompt for prompt in prompts])
+            inputs = {"input_ids": input_ids, "attention_mask": (input_ids != 0).long()}
+            if num_images:
+                vision_config = config.vision_config
+                patch_dim = 3 * vision_config.temporal_patch_size * vision_config.patch_size**2
+                inputs["pixel_values"] = torch.randn(16 * num_images, patch_dim)
+                inputs["image_grid_thw"] = torch.tensor([[1, 4, 4]] * num_images)
+                if is_transformers_version(">=", "5.3"):
+                    inputs["mm_token_type_ids"] = (input_ids == config.image_token_id).int()
+            return inputs
+
+        def generate(model, inputs, **kwargs):
+            with torch.no_grad():
+                return model.generate(
+                    **copy.deepcopy(inputs),
+                    max_new_tokens=num_new_tokens,
+                    min_new_tokens=num_new_tokens,
+                    do_sample=False,
+                    pad_token_id=0,
+                    return_dict_in_generate=True,
+                    **kwargs,
+                )
+
+        cases = {
+            "image in the padded prompt": get_inputs([[*image, *text[:2]], [*image, *text]], num_images=2),
+            "image in the longest prompt": get_inputs([text[:3], [*image, *text]], num_images=1),
+            "text only": get_inputs([text[:3], text]),
+            "no padding": get_inputs([[*image, *text], [*image, *text[::-1]]], num_images=2),
+        }
+        for name, inputs in cases.items():
+            with self.subTest(name):
+                length = inputs["input_ids"].shape[1]
+                # the same tokens are forced on both models, so that every step can be compared
+                kwargs = {
+                    "output_logits": True,
+                    "prefix_allowed_tokens_fn": lambda batch_id, ids: [forced_tokens[batch_id][len(ids) - length]],
+                }
+                expected = generate(transformers_model, inputs, **kwargs)
+                outputs = generate(ov_model, inputs, **kwargs)
+                torch.testing.assert_close(
+                    torch.stack(outputs.logits), torch.stack(expected.logits), atol=1e-5, rtol=0, check_dtype=False
+                )
+
+        with self.subTest("beam search"):
+            kwargs = {"num_beams": 3, "num_return_sequences": 3, "output_scores": True}
+            expected = generate(transformers_model, cases["text only"], **kwargs)
+            outputs = generate(ov_model, cases["text only"], **kwargs)
+            self.assertTrue(torch.equal(outputs.sequences, expected.sequences))
+            torch.testing.assert_close(outputs.sequences_scores, expected.sequences_scores, atol=1e-5, rtol=0)
+
+        del transformers_model, ov_model
+        gc.collect()
+
     def _generate_random_audio_data(self):
         np.random.seed(10)
         sampling_rate = 16000
