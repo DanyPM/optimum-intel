@@ -10161,19 +10161,25 @@ class LlamaEagle3ForCausalLM(LlamaPreTrainedModel, GenerationMixin):
 def _dflash_attention_masks(
     attention_mask: torch.Tensor,
     token_type_ids: torch.Tensor,
+    query_len: int,
     sliding_window: Optional[int],
     dtype: torch.dtype,
-) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
-    """Additive [batch, 1, query_len, kv_len] masks for the full and the sliding-window layers.
+    is_full_causal: bool = False,
+    is_sliding_causal: bool = False,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Additive [batch, 1, query_len, kv_len] masks for the full_attention and the sliding_attention layers.
 
     Queries are the new rows [context; block] and keys are [past; context; block]. Attention is causal,
     except that block rows (token_type_ids == 1) also see the later block rows, which makes the block
     bidirectional. These are the PagedAttentionExtension token_type_ids semantics: SDPAToPagedAttention
     forwards token_type_ids because the masks depend on it, and it recognizes the sliding mask form
     Select(.., Select(Unsqueeze(Unsqueeze(distance >= window)))) as the PagedAttentionExtension sliding_window.
+    Without a sliding_window, the sliding_attention layers see the whole past.
+
+    With is_full_causal or is_sliding_causal, the block is causal too in the layers of that type. Their mask must not
+    depend on token_type_ids, even through its shape: PagedAttention would treat the block as bidirectional.
     """
     batch_size, kv_len = attention_mask.shape
-    query_len = token_type_ids.shape[1]
     past_len = kv_len - query_len
     device = attention_mask.device
     min_value = torch.tensor(torch.finfo(dtype).min, dtype=dtype, device=device)
@@ -10181,20 +10187,22 @@ def _dflash_attention_masks(
 
     key_positions = torch.arange(kv_len, device=device)
     query_positions = torch.arange(past_len, kv_len, device=device)
+    future = (key_positions[None, :] > query_positions[:, None])[None, :, :]
     # cached keys are committed context, never block rows
     past_token_types = torch.zeros((batch_size, past_len), dtype=token_type_ids.dtype, device=device)
     key_token_types = torch.cat([past_token_types, token_type_ids], dim=1)
     bidirectional = (token_type_ids[:, :, None] == 1) & (key_token_types[:, None, :] == 1)
-    future = key_positions[None, :] > query_positions[:, None]
     padding = attention_mask[:, None, :] == 0
-    masked = ((future[None, :, :] & ~bidirectional) | padding)[:, None, :, :]
+    causal_masked = (future | padding)[:, None, :, :]
+    masked = ((future & ~bidirectional) | padding)[:, None, :, :]
 
-    full_mask = torch.where(masked, min_value, zero)
+    full_mask = torch.where(causal_masked if is_full_causal else masked, min_value, zero)
     if sliding_window is None:
-        return full_mask, None
-    outside_window = (query_positions[:, None] - key_positions[None, :]) >= sliding_window
-    window_mask = torch.where(outside_window.unsqueeze(0).unsqueeze(0), min_value, zero)
-    return full_mask, torch.where(masked, min_value, window_mask)
+        window_mask = zero
+    else:
+        outside_window = (query_positions[:, None] - key_positions[None, :]) >= sliding_window
+        window_mask = torch.where(outside_window.unsqueeze(0).unsqueeze(0), min_value, zero)
+    return full_mask, torch.where(causal_masked if is_sliding_causal else masked, min_value, window_mask)
 
 
 def _dflash_block_tap_masks(
@@ -10224,8 +10232,8 @@ class Qwen3DFlashAttention(Qwen3Attention):
         Q        [ 0   0   0   | q   q   q   ]   projected for block rows only
         output                 [ o   o   o   ]   block rows only
 
-    PagedAttention needs one query per key row, hence the zero queries. The mask carries the causal pattern
-    with a bidirectional block; is_causal is False so a missing mask never falls back to causal attention.
+    PagedAttention needs one query per key row, hence the zero queries. The mask carries the attention pattern,
+    also for a causal block; is_causal is False so a missing mask never falls back to causal attention.
     The cache keeps the block rows: the next step starts at the committed length and overwrites them.
     """
 
@@ -10364,6 +10372,10 @@ class Qwen3DFlashDraftModel(Qwen3PreTrainedModel):
         self.layers = nn.ModuleList(
             [self.decoder_layer_class(config, layer_idx) for layer_idx in range(config.num_hidden_layers)]
         )
+        # When the config does not say, the block is causal in the sliding_attention layers only, as in z-lab/dflash
+        is_causal = dflash_config.get("is_causal")
+        self.is_full_causal = is_causal is True
+        self.is_sliding_causal = is_causal is not False
         self.target_layer_ids = dflash_config.get("target_layer_ids", [])
         self.norm = Qwen3RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
         self.rotary_emb = Qwen3RotaryEmbedding(config)
@@ -10443,24 +10455,26 @@ class Qwen3DFlashDraftModel(Qwen3PreTrainedModel):
                 dtype=torch.long,
                 device=noise_states.device,
             )
-        has_sliding_layers = any(layer.self_attn.sliding_window is not None for layer in self.layers)
         full_mask, sliding_mask = _dflash_attention_masks(
             attention_mask,
             token_type_ids,
-            self.config.sliding_window if has_sliding_layers else None,
+            noise_states.shape[1],
+            self.config.sliding_window,
             noise_states.dtype,
+            is_full_causal=self.is_full_causal,
+            is_sliding_causal=self.is_sliding_causal,
         )
         # cos/sin of every row: keys use all of them, queries pick the block rows
         position_embeddings = self.rotary_emb(noise_states, position_ids)
         layer_inputs = self._dflash_layer_inputs(token_type_ids, block_rows)
         # from here on the residual stream holds only the block rows
         noise_states = noise_states.flatten(0, 1).index_select(0, block_rows)
-        for layer in self.layers:
+        for layer, layer_type in zip(self.layers, self.config.layer_types):
             noise_states = layer(
                 target_hidden=target_hidden,
                 hidden_states=noise_states,
                 block_rows=block_rows,
-                attention_mask=full_mask if layer.self_attn.sliding_window is None else sliding_mask,
+                attention_mask=sliding_mask if layer_type == "sliding_attention" else full_mask,
                 past_key_values=past_key_values,
                 position_embeddings=position_embeddings,
                 **layer_inputs,
@@ -10650,6 +10664,7 @@ def get_muse_glimmer_assistant_draft_model_class():
             full_mask, sliding_mask = _dflash_attention_masks(
                 attention_mask,
                 token_type_ids,
+                token_type_ids.shape[1],
                 self.config.sliding_window + 1 if has_sliding_layers else None,
                 inputs_embeds.dtype,
             )

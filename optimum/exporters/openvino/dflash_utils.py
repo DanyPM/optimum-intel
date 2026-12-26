@@ -44,6 +44,7 @@ DFLASH_COMMON_CONFIG_FIELDS = (
     "mask_token_id",
     "target_layer_ids",
 )
+DFLASH_COMMON_OPTIONAL_CONFIG_FIELDS = ("is_causal", "causal")
 DFLASH2_REQUIRED_CONFIG_FIELDS = (
     "conv_group_size",
     "conv_kernel_size",
@@ -99,16 +100,22 @@ def _normalize_dflash_config(config: PretrainedConfig, version: int) -> Dict[str
     else:
         raise ValueError("DFlash dflash_config must be a mapping.")
 
-    config_fields = DFLASH_COMMON_CONFIG_FIELDS
+    config_fields = DFLASH_COMMON_CONFIG_FIELDS + DFLASH_COMMON_OPTIONAL_CONFIG_FIELDS
     if version == 2:
         config_fields += DFLASH2_REQUIRED_CONFIG_FIELDS + DFLASH2_OPTIONAL_CONFIG_FIELDS
     for name in config_fields:
         flat_value = getattr(config, name, None)
-        if name in dflash_config:
+        if name in DFLASH_COMMON_OPTIONAL_CONFIG_FIELDS and dflash_config.get(name) is None:
+            dflash_config[name] = flat_value
+        elif name in dflash_config:
             if flat_value is not None and flat_value != dflash_config[name]:
                 raise ValueError(f"DFlash configuration field {name!r} has conflicting nested and flat values.")
         elif flat_value is not None:
             dflash_config[name] = flat_value
+
+    # some drafts name it `causal`
+    if dflash_config.get("is_causal") is None:
+        dflash_config["is_causal"] = dflash_config.get("causal")
     return dflash_config
 
 
@@ -139,6 +146,10 @@ def _validate_common_dflash_config(config: PretrainedConfig, dflash_config: Dict
             f"DFlash v{version} dflash_config['target_layer_ids'] must be a non-empty sequence "
             "of unique non-negative integers."
         )
+
+    is_causal = dflash_config["is_causal"]
+    if is_causal is not None and not isinstance(is_causal, bool):
+        raise ValueError(f"DFlash v{version} is_causal must be a boolean, got {is_causal!r}.")
 
 
 def _validate_dflash2_config(config: PretrainedConfig, dflash_config: Dict[str, Any]) -> None:

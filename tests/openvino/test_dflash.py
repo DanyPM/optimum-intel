@@ -661,6 +661,13 @@ class DFlash2ExportTest(unittest.TestCase):
                 setattr(flat_config, name, value)
         self.assertEqual(parse_and_validate_dflash_config(flat_config).values, dflash.values)
 
+        for name in ("is_causal", "causal"):
+            causal_config = deepcopy(config)
+            causal_config.is_causal = None
+            causal_config.dflash_config[name] = None
+            setattr(causal_config, name, True)
+            self.assertIs(parse_and_validate_dflash_config(causal_config).values["is_causal"], True)
+
         zero_softcap_config = deepcopy(config)
         zero_softcap_config.dflash_config["final_logit_softcapping"] = 0.0
         self.assertEqual(parse_and_validate_dflash_config(zero_softcap_config).values["final_logit_softcapping"], 0.0)
@@ -681,6 +688,7 @@ class DFlash2ExportTest(unittest.TestCase):
             ("mask_token_id", {}, {"mask_token_id": 151936}, "mask_token_id"),
             ("flat_conflict", {"selector_rank": 9}, {}, "conflicting nested and flat"),
             ("model_type", {"model_type": "muse_glimmer"}, {}, "only Qwen3"),
+            ("is_causal_type", {"is_causal": "true"}, {}, "is_causal must be a boolean"),
             ("architectures", {"architectures": ["Qwen3ForCausalLM", "DFlash2DraftModel"]}, {}, "architectures"),
         )
     )
@@ -869,17 +877,30 @@ class DFlashPagedAttentionTest(unittest.TestCase):
 
     # A DSpark draft has the DFlash backbone. The DFlash-2 draft has grouped-query attention, as the released drafts,
     # so the converted graph covers the K/V head expansion, and base kernels that reach the previous rows.
-    VARIANTS = (("qwen3_dflash",), ("qwen3_dflash2",))
+    # The last value is is_causal as the draft reads it: when the config does not say, the block is causal in the
+    # sliding_attention layers only. The config of the DFlash-2 draft has is_causal=False.
+    VARIANTS = (
+        ("qwen3_dflash", {}, None),
+        ("qwen3_dflash2", {"is_causal": None}, None),
+        ("qwen3_dflash", {"dflash_config": {"causal": True}}, True),
+        ("qwen3_dflash", {"dflash_config": {"is_causal": False}}, False),
+        ("qwen3_dflash2", {"is_causal": True}, True),
+        ("qwen3_dflash2", {}, False),
+    )
 
     @staticmethod
-    def _model(model_name):
+    def _model(model_name, causal_fields, layer_types=("sliding_attention", "full_attention"), has_window=True):
         model_path = MODEL_NAMES[model_name]
+        config = AutoConfig.from_pretrained(model_path)
+        if "dflash_config" in causal_fields:
+            causal_fields = {"dflash_config": {**config.dflash_config, **causal_fields["dflash_config"]}}
         return load_native_draft_model(
-            AutoConfig.from_pretrained(model_path).architectures[0],
+            config.architectures[0],
             model_path,
-            layer_types=["sliding_attention", "full_attention"],
-            use_sliding_window=True,
+            layer_types=list(layer_types),
+            use_sliding_window=has_window,
             sliding_window=_SLIDING_WINDOW,
+            **causal_fields,
         ).eval()
 
     @staticmethod
@@ -920,7 +941,7 @@ class DFlashPagedAttentionTest(unittest.TestCase):
             node = node.input_value(0).get_node()
         return node.get_data()
 
-    def _assert_paged_attention_conversion(self, model, config):
+    def _assert_paged_attention_conversion(self, model, config, is_causal):
         ops = Counter(op.get_type_name() for op in model.get_ops())
         self.assertEqual(ops["ScaledDotProductAttention"], config.num_hidden_layers)
         paged_attention_transformation(model)
@@ -939,15 +960,19 @@ class DFlashPagedAttentionTest(unittest.TestCase):
                 token_type_source = op.input_value(_PA_TOKEN_TYPE_IDS).get_node()
                 if token_type_source.get_type_name() == "Convert":
                     token_type_source = token_type_source.input_value(0).get_node()
-                self.assertIs(token_type_source, token_type_ids)
-                expected_window = _SLIDING_WINDOW if config.layer_types[layer_idx] == "sliding_attention" else 0
+                is_sliding = config.layer_types[layer_idx] == "sliding_attention"
+                if is_sliding if is_causal is None else is_causal:
+                    self.assertEqual(self._source_constant(op.input_value(_PA_TOKEN_TYPE_IDS)).size, 0)
+                else:
+                    self.assertIs(token_type_source, token_type_ids)
+                expected_window = _SLIDING_WINDOW if is_sliding else 0
                 self.assertEqual(self._source_constant(op.input_value(_PA_SLIDING_WINDOW)).item(), expected_window)
 
-    def _compile_paged_draft(self, draft_path, config, num_blocks):
+    def _compile_paged_draft(self, draft_path, config, num_blocks, is_causal):
         """The draft converted to PagedAttention and compiled on CPU, with zeroed caches of num_blocks blocks."""
         core = ov.Core()
         paged_model = core.read_model(draft_path)
-        self._assert_paged_attention_conversion(paged_model, config)
+        self._assert_paged_attention_conversion(paged_model, config, is_causal)
         properties = {"INFERENCE_PRECISION_HINT": "f32", "KV_CACHE_PRECISION": "f32"}
         compiled = core.compile_model(paged_model, "CPU", properties)
         request = compiled.create_infer_request()
@@ -986,8 +1011,29 @@ class DFlashPagedAttentionTest(unittest.TestCase):
         }
 
     @parameterized.expand(VARIANTS)
-    def test_per_row_draft_reads_each_input_only_in_its_rows(self, model_name):
-        model = self._model(model_name)
+    def test_block_rows_see_later_rows_only_in_a_bidirectional_block(self, model_name, causal_fields, is_causal):
+        cases = (
+            ("sliding_attention", True, True),
+            ("sliding_attention", False, True),
+            ("full_attention", True, False),
+        )
+        for layer_type, has_window, default in cases:
+            with self.subTest(layer_type=layer_type, has_window=has_window):
+                model = self._model(model_name, causal_fields, [layer_type] * 2, has_window)
+                torch.manual_seed(4)
+                inputs = _per_row_inputs(model.config, context_length=5, block_length=4, committed_length=0)
+                changed = dict(inputs, inputs_embeds=inputs["inputs_embeds"].clone())
+                changed["inputs_embeds"][:, -1] = torch.randn(model.config.hidden_size)
+                with torch.no_grad():
+                    reference = model(**inputs, use_cache=False).last_hidden_state
+                    output = model(**changed, use_cache=False).last_hidden_state
+                is_block_causal = default if is_causal is None else is_causal
+                self.assertEqual(torch.allclose(output[:, :-1], reference[:, :-1]), is_block_causal)
+                self.assertFalse(torch.allclose(output[:, -1], reference[:, -1]))
+
+    @parameterized.expand(VARIANTS)
+    def test_per_row_draft_reads_each_input_only_in_its_rows(self, model_name, causal_fields, _):
+        model = self._model(model_name, causal_fields)
         torch.manual_seed(2)
         inputs = _per_row_inputs(model.config, context_length=5, block_length=4, committed_length=0)
         is_block = inputs["token_type_ids"][..., None] == 1
@@ -1008,8 +1054,8 @@ class DFlashPagedAttentionTest(unittest.TestCase):
         self.assertFalse(torch.allclose(context_output, reference))
 
     @parameterized.expand(VARIANTS)
-    def test_paged_backend_matches_pytorch(self, model_name):
-        model = self._model(model_name)
+    def test_paged_backend_matches_pytorch(self, model_name, causal_fields, is_causal):
+        model = self._model(model_name, causal_fields)
         config = model.config
         torch.manual_seed(3)
         sequences = []
@@ -1026,7 +1072,9 @@ class DFlashPagedAttentionTest(unittest.TestCase):
         )
         with TemporaryDirectory() as tmpdirname:
             draft_path = self._export_draft(model, Path(tmpdirname))
-            request, cache_names = self._compile_paged_draft(draft_path, config, blocks_per_sequence * len(sequences))
+            request, cache_names = self._compile_paged_draft(
+                draft_path, config, blocks_per_sequence * len(sequences), is_causal
+            )
             committed_lengths = [0] * len(sequences)
             for step in range(len(_DRAFT_STEPS[0])):
                 step_inputs = [inputs[step] for inputs in sequences]
