@@ -1007,6 +1007,47 @@ class DFlashPagedAttentionTest(unittest.TestCase):
         torch.testing.assert_close(ignored_output, reference)
         self.assertFalse(torch.allclose(context_output, reference))
 
+    @staticmethod
+    def _load_draft_with_config(checkpoint_dir, dflash_fields, **config_fields):
+        """The tiny draft loaded from a checkpoint whose config.json has these fields; None removes a field."""
+        draft = load_native_draft_model("DFlashDraftModel", MODEL_NAMES["qwen3_dflash"])
+        draft.save_pretrained(checkpoint_dir)
+        config_path = Path(checkpoint_dir) / "config.json"
+        config = json.loads(config_path.read_text())
+        config["architectures"] = ["DFlashDraftModel"]
+        config["dflash_config"] = {**config["dflash_config"], **dflash_fields}
+        config.update(config_fields)
+        config_path.write_text(json.dumps({name: value for name, value in config.items() if value is not None}))
+        return load_native_draft_model("DFlashDraftModel", checkpoint_dir).eval()
+
+    @parameterized.expand(
+        (
+            ("sliding_layers", ["sliding_attention", "full_attention"], {"swa_window_size": _SLIDING_WINDOW}, None),
+            ("full_layers", ["full_attention", "full_attention"], {"swa_window_size": _SLIDING_WINDOW}, None),
+            ("no_layer_types", None, {"swa_window_size": _SLIDING_WINDOW}, None),
+            ("sliding_window_field", ["sliding_attention", "full_attention"], {}, True),
+        )
+    )
+    def test_use_swa_exports_the_window(self, _, layer_types, dflash_fields, use_sliding_window):
+        expected_layer_types = ["sliding_attention"] * 2
+        if layer_types and "sliding_attention" in layer_types:
+            expected_layer_types = layer_types
+        with TemporaryDirectory() as checkpoint_dir, TemporaryDirectory() as export_dir:
+            model = self._load_draft_with_config(
+                checkpoint_dir,
+                {"use_swa": True, **dflash_fields},
+                layer_types=layer_types,
+                use_sliding_window=use_sliding_window,
+                sliding_window=_SLIDING_WINDOW,
+            )
+            self.assertEqual(model.config.layer_types, expected_layer_types)
+            draft_path = self._export_draft(model, Path(export_dir))
+            self._assert_paged_attention_conversion(ov.Core().read_model(draft_path), model.config)
+
+    def test_use_swa_without_a_window_is_rejected(self):
+        with TemporaryDirectory() as checkpoint_dir, self.assertRaisesRegex(ValueError, "swa_window_size"):
+            self._load_draft_with_config(checkpoint_dir, {"use_swa": True}, use_sliding_window=None)
+
     @parameterized.expand(VARIANTS)
     def test_paged_backend_matches_pytorch(self, model_name):
         model = self._model(model_name)

@@ -60,6 +60,7 @@ from optimum.exporters.openvino._ov_ops import convert_recurrent_attention_cell,
 from optimum.exporters.openvino.base import OpenVINOConfig
 from optimum.exporters.openvino.dflash_utils import (
     DFLASH_ARCHITECTURES,
+    apply_swa_config,
     config_architecture,
     parse_and_validate_dflash_config,
     parse_and_validate_dspark_config,
@@ -10361,6 +10362,7 @@ class Qwen3DFlashDraftModel(Qwen3PreTrainedModel):
             dflash_config = parse_and_validate_dflash_config(config, expected_version=self.dflash_version).values
         else:
             dflash_config = getattr(config, "dflash_config", None) or config.to_dict()
+        apply_swa_config(config)
         self.layers = nn.ModuleList(
             [self.decoder_layer_class(config, layer_idx) for layer_idx in range(config.num_hidden_layers)]
         )

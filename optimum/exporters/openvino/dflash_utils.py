@@ -189,6 +189,34 @@ def _is_positive_int(value: Any) -> bool:
     return isinstance(value, int) and not isinstance(value, bool) and value > 0
 
 
+def apply_swa_config(config: PretrainedConfig) -> None:
+    """Express the `use_swa` and `swa_window_size` fields of a draft with the sliding window fields of Qwen3Config.
+
+    As in vLLM, `use_swa` makes every layer slide when `layer_types` names no sliding layer. These drafts leave out
+    `use_sliding_window`, without which Qwen3Config drops `sliding_window`.
+    """
+    nested_config = getattr(config, "dflash_config", None) or {}
+
+    def value(name):
+        nested_value = nested_config.get(name)
+        return getattr(config, name, None) if nested_value is None else nested_value
+
+    if not value("use_swa"):
+        return
+    window = value("swa_window_size")
+    if window is None:
+        window = config.sliding_window
+    if not _is_positive_int(window):
+        raise ValueError(
+            "A draft with use_swa requires a positive integer swa_window_size, or sliding_window with "
+            f"use_sliding_window, got {window!r}."
+        )
+    if "sliding_attention" not in config.layer_types:
+        config.layer_types = ["sliding_attention"] * config.num_hidden_layers
+    config.use_sliding_window = True
+    config.sliding_window = window
+
+
 def parse_and_validate_dflash_config(config: PretrainedConfig, expected_version: int | None = None) -> DFlashConfig:
     """Detect and validate a DFlash draft config, branching by checkpoint version."""
     version = _detect_dflash_version(config)
